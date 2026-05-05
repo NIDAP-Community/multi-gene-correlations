@@ -40,6 +40,10 @@ utils::globalVariables(c(
 #' @param clinical_use_signature Logical; when `TRUE`, correlate the computed signature score with the requested clinical columns.
 #' @param clinical_use_genes Logical; when `TRUE`, compute per-gene correlations versus the requested clinical columns.
 #' @param clinical_box_colors Optional color vector used for clinical categorical box plots; defaults to a 20-color palette.
+#' @param run_covariate_adjusted Logical; when `TRUE`, compute partial Pearson correlations adjusted for metadata covariates.
+#' @param covariate_columns Character vector naming metadata columns to adjust for in the partial correlations.
+#' @param minimum_adjusted_samples Minimum complete-case samples required for a covariate-adjusted correlation.
+#' @param plot_adjusted_results Logical; when `TRUE`, return adjusted bar plots, heatmap, and residual scatter plots.
 #'
 #' @return List with components `pathways` (merged correlation table), `plots` (per-category bar plots and the
 #'   heatmap object), and `run_parameters` (metadata describing the run setup).
@@ -65,7 +69,11 @@ Multi_Gene_Correlations_to_Signature <- function(
     clinical_columns = character(),
     clinical_use_signature = TRUE,
     clinical_use_genes = FALSE,
-    clinical_box_colors = character()
+    clinical_box_colors = character(),
+    run_covariate_adjusted = FALSE,
+    covariate_columns = character(),
+    minimum_adjusted_samples = 5,
+    plot_adjusted_results = TRUE
 ) {
     suppressPackageStartupMessages({
         library(dplyr)
@@ -132,8 +140,19 @@ Multi_Gene_Correlations_to_Signature <- function(
     if (!is.logical(clinical_use_genes) || length(clinical_use_genes) != 1) {
         stop("clinical_use_genes must be a single logical value.")
     }
+    if (!is.logical(run_covariate_adjusted) || length(run_covariate_adjusted) != 1) {
+        stop("run_covariate_adjusted must be a single logical value.")
+    }
+    if (!is.logical(plot_adjusted_results) || length(plot_adjusted_results) != 1) {
+        stop("plot_adjusted_results must be a single logical value.")
+    }
+    if (!is.numeric(minimum_adjusted_samples) || length(minimum_adjusted_samples) != 1 || is.na(minimum_adjusted_samples) || minimum_adjusted_samples < 3) {
+        stop("minimum_adjusted_samples must be a single numeric value of at least 3.")
+    }
     clinical_columns <- unique(clinical_columns)
     clinical_columns <- clinical_columns[clinical_columns != ""]
+    covariate_columns <- unique(covariate_columns)
+    covariate_columns <- covariate_columns[covariate_columns != ""]
         default_clinical_colors <- c(
             "#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd",
             "#8c564b", "#e377c2", "#7f7f7f", "#bcbd22", "#17becf",
@@ -153,6 +172,18 @@ Multi_Gene_Correlations_to_Signature <- function(
                 paste(missing_clinical, collapse = ", ")
             ))
             clinical_columns <- intersect(clinical_columns, colnames(sample_metadata))
+        }
+    }
+    if (isTRUE(run_covariate_adjusted)) {
+        if (length(covariate_columns) == 0) {
+            stop("covariate_columns must include at least one metadata column when run_covariate_adjusted is TRUE.")
+        }
+        missing_covariates <- setdiff(covariate_columns, colnames(sample_metadata))
+        if (length(missing_covariates) > 0) {
+            stop(sprintf(
+                "Covariate columns not found in metadata: %s",
+                paste(missing_covariates, collapse = ", ")
+            ))
         }
     }
 
@@ -315,7 +346,224 @@ Multi_Gene_Correlations_to_Signature <- function(
         })
     }
 
-    calculate_correlation <- function(filtcounts, signature_values, category_label) {
+    usable_adjustment_covariates <- function(model_df, requested_covariates) {
+        requested_covariates[vapply(requested_covariates, function(covariate) {
+            values <- model_df[[covariate]]
+            if (all(is.na(values))) {
+                return(FALSE)
+            }
+            length(unique(values[!is.na(values)])) > 1
+        }, logical(1))]
+    }
+
+    residualize_values <- function(values, covariate_df, covariates_used) {
+        model_df <- data.frame(value = values, covariate_df[, covariates_used, drop = FALSE], check.names = FALSE)
+        formula_text <- paste("value ~", paste(sprintf("`%s`", covariates_used), collapse = " + "))
+        stats::residuals(stats::lm(stats::as.formula(formula_text), data = model_df))
+    }
+
+    partial_correlation_one <- function(gene_values, signature_values, metadata_df, requested_covariates) {
+        model_df <- data.frame(
+            gene_expression = as.numeric(gene_values),
+            signature_score = as.numeric(signature_values),
+            metadata_df[, requested_covariates, drop = FALSE],
+            check.names = FALSE
+        )
+        model_df <- model_df[stats::complete.cases(model_df), , drop = FALSE]
+        if (nrow(model_df) < minimum_adjusted_samples) {
+            return(list(
+                partial_corr = NA_real_,
+                p_value = NA_real_,
+                conf_low = NA_real_,
+                conf_high = NA_real_,
+                n = nrow(model_df),
+                covariates_used = character(),
+                status = "too_few_complete_samples"
+            ))
+        }
+
+        covariates_used <- usable_adjustment_covariates(model_df, requested_covariates)
+        if (length(covariates_used) == 0) {
+            return(list(
+                partial_corr = NA_real_,
+                p_value = NA_real_,
+                conf_low = NA_real_,
+                conf_high = NA_real_,
+                n = nrow(model_df),
+                covariates_used = character(),
+                status = "no_usable_covariates"
+            ))
+        }
+
+        gene_residuals <- residualize_values(model_df$gene_expression, model_df, covariates_used)
+        signature_residuals <- residualize_values(model_df$signature_score, model_df, covariates_used)
+        ok <- stats::complete.cases(gene_residuals, signature_residuals)
+        if (sum(ok) < 3 || stats::sd(gene_residuals[ok]) == 0 || stats::sd(signature_residuals[ok]) == 0) {
+            return(list(
+                partial_corr = NA_real_,
+                p_value = NA_real_,
+                conf_low = NA_real_,
+                conf_high = NA_real_,
+                n = sum(ok),
+                covariates_used = covariates_used,
+                status = "insufficient_residual_variance"
+            ))
+        }
+
+        test_result <- suppressWarnings(stats::cor.test(gene_residuals[ok], signature_residuals[ok], method = "pearson"))
+        ci <- test_result$conf.int
+        ci_vals <- if (is.null(ci) || length(ci) < 2) c(NA_real_, NA_real_) else ci[1:2]
+        list(
+            partial_corr = round(unname(test_result$estimate), 3),
+            p_value = test_result$p.value,
+            conf_low = ci_vals[1],
+            conf_high = ci_vals[2],
+            n = sum(ok),
+            covariates_used = covariates_used,
+            status = "ok"
+        )
+    }
+
+    calculate_adjusted_correlation <- function(filtcounts, signature_values, category_metadata) {
+        if (!isTRUE(run_covariate_adjusted)) {
+            return(NULL)
+        }
+        sample_order <- colnames(filtcounts)
+        category_metadata <- category_metadata[match(sample_order, category_metadata[[sample_column]]), , drop = FALSE]
+        adjusted_results <- lapply(rownames(filtcounts), function(current_gene) {
+            partial_correlation_one(
+                gene_values = filtcounts[current_gene, ],
+                signature_values = signature_values,
+                metadata_df = category_metadata,
+                requested_covariates = covariate_columns
+            )
+        })
+
+        adjusted_table <- data.frame(
+            gene = rownames(filtcounts),
+            adjusted_partial_corr = vapply(adjusted_results, function(x) x$partial_corr, numeric(1)),
+            adjusted_p_value = vapply(adjusted_results, function(x) x$p_value, numeric(1)),
+            adjusted_conf_low = vapply(adjusted_results, function(x) x$conf_low, numeric(1)),
+            adjusted_conf_high = vapply(adjusted_results, function(x) x$conf_high, numeric(1)),
+            adjusted_n = vapply(adjusted_results, function(x) x$n, integer(1)),
+            covariates_requested = paste(covariate_columns, collapse = ";"),
+            covariates_used = vapply(adjusted_results, function(x) paste(x$covariates_used, collapse = ";"), character(1)),
+            adjusted_status = vapply(adjusted_results, function(x) x$status, character(1)),
+            stringsAsFactors = FALSE
+        )
+        adjusted_table$adjusted_p_adj <- stats::p.adjust(adjusted_table$adjusted_p_value, method = "BH")
+        adjusted_table
+    }
+
+    build_adjusted_barplot <- function(adjusted_table, category_label) {
+        if (!isTRUE(plot_adjusted_results) || is.null(adjusted_table) || nrow(adjusted_table) == 0) {
+            return(NULL)
+        }
+        adjusted_plot_table <- adjusted_table %>%
+            mutate(
+                annotation = dplyr::case_when(
+                    is.na(.data$adjusted_p_adj) ~ "",
+                    .data$adjusted_p_adj < 0.001 ~ "***",
+                    .data$adjusted_p_adj < 0.01 ~ "**",
+                    .data$adjusted_p_adj < 0.05 ~ "*",
+                    TRUE ~ ""
+                ),
+                gene = reorder(.data$gene, .data$adjusted_partial_corr, na.rm = TRUE),
+                text_hjust = ifelse(.data$adjusted_partial_corr >= 0, -0.4, 1.4)
+            )
+
+        max_abs_plot <- max(abs(adjusted_plot_table$adjusted_partial_corr), na.rm = TRUE)
+        if (!is.finite(max_abs_plot) || max_abs_plot == 0) {
+            max_abs_plot <- 1
+        }
+        rounding_step_plot <- max(0.1, signif(max_abs_plot / 5, 1))
+        max_abs_plot <- ceiling(max_abs_plot / rounding_step_plot) * rounding_step_plot
+        mid_plot <- max_abs_plot / 2
+
+        title_text <- sprintf(
+            "Adjusted partial correlation to %s in %s",
+            full_signature_title,
+            category_label
+        )
+        wrapped_title <- stringr::str_wrap(title_text, width = ifelse(nchar(title_text) > 80, 60, 80))
+
+        ggplot(adjusted_plot_table, aes(x = gene, y = adjusted_partial_corr, fill = adjusted_partial_corr)) +
+            geom_bar(stat = "identity") +
+            theme_bw() +
+            coord_flip() +
+            geom_text(aes(label = annotation, hjust = text_hjust), color = "black") +
+            scale_fill_gradientn(
+                colors = rev(rd_bu_colors),
+                na.value = "grey80",
+                guide = "colourbar",
+                limits = c(-max_abs_plot, max_abs_plot),
+                breaks = c(-max_abs_plot, -mid_plot, 0, mid_plot, max_abs_plot)
+            ) +
+            scale_y_continuous(limits = c(-1, 1)) +
+            theme_bw() +
+            labs(
+                title = wrapped_title,
+                subtitle = sprintf("Adjusted for: %s", paste(covariate_columns, collapse = ", ")),
+                x = "Gene",
+                y = "Partial Correlation Coefficient"
+            )
+    }
+
+    build_adjusted_residual_scatter <- function(filtcounts, signature_values, category_metadata, adjusted_table, category_label) {
+        if (!isTRUE(plot_adjusted_results) || is.null(adjusted_table) || nrow(adjusted_table) == 0 || nrow(filtcounts) > 12) {
+            return(NULL)
+        }
+        sample_order <- colnames(filtcounts)
+        category_metadata <- category_metadata[match(sample_order, category_metadata[[sample_column]]), , drop = FALSE]
+
+        scatter_records <- lapply(rownames(filtcounts), function(current_gene) {
+            result_row <- adjusted_table[adjusted_table$gene == current_gene, , drop = FALSE]
+            if (nrow(result_row) == 0 || result_row$adjusted_status[1] != "ok") {
+                return(NULL)
+            }
+            covariates_used <- strsplit(result_row$covariates_used[1], ";", fixed = TRUE)[[1]]
+            covariates_used <- covariates_used[nzchar(covariates_used)]
+            model_df <- data.frame(
+                gene_expression = as.numeric(filtcounts[current_gene, ]),
+                signature_score = as.numeric(signature_values),
+                category_metadata[, covariates_used, drop = FALSE],
+                check.names = FALSE
+            )
+            model_df <- model_df[stats::complete.cases(model_df), , drop = FALSE]
+            if (nrow(model_df) < minimum_adjusted_samples) {
+                return(NULL)
+            }
+            data.frame(
+                gene = current_gene,
+                gene_residual = residualize_values(model_df$gene_expression, model_df, covariates_used),
+                signature_residual = residualize_values(model_df$signature_score, model_df, covariates_used),
+                gene_label = sprintf(
+                    "%s (partial r=%.2f, p=%.2g)",
+                    current_gene,
+                    result_row$adjusted_partial_corr[1],
+                    result_row$adjusted_p_value[1]
+                ),
+                stringsAsFactors = FALSE
+            )
+        })
+        scatter_df <- dplyr::bind_rows(scatter_records)
+        if (nrow(scatter_df) == 0) {
+            return(NULL)
+        }
+        ggplot(scatter_df, aes(x = signature_residual, y = gene_residual)) +
+            geom_point(alpha = 0.6, size = 1.5, color = "#336699") +
+            geom_smooth(method = "lm", se = FALSE, color = "#FF8C00") +
+            facet_wrap(~gene_label, scales = "free") +
+            theme_bw() +
+            labs(
+                title = sprintf("Covariate-adjusted %s vs Gene Expression in %s", full_signature_title, category_label),
+                subtitle = sprintf("Residualized on: %s", paste(covariate_columns, collapse = ", ")),
+                x = sprintf("%s Score Residual", full_signature_title),
+                y = "Gene Expression Residual"
+            )
+    }
+
+    calculate_correlation <- function(filtcounts, signature_values, category_label, category_metadata = NULL) {
         results <- calc_correlation(filtcounts, signature_values)
         correlations <- vapply(results, function(x) x$corr, numeric(1))
         p_values <- vapply(results, function(x) x$pval, numeric(1))
@@ -439,14 +687,47 @@ Multi_Gene_Correlations_to_Signature <- function(
         tidy_table <- corr_table %>%
             as.data.frame() %>%
             select(gene, corr, p_value, p_adj, conf_low, conf_high)
+
+        adjusted_table <- NULL
+        adjusted_plot <- NULL
+        adjusted_scatter <- NULL
+        if (isTRUE(run_covariate_adjusted)) {
+            adjusted_table <- calculate_adjusted_correlation(filtcounts, signature_values, category_metadata)
+            tidy_table <- dplyr::left_join(tidy_table, adjusted_table, by = "gene")
+            adjusted_plot <- build_adjusted_barplot(adjusted_table, category_label)
+            adjusted_scatter <- build_adjusted_residual_scatter(
+                filtcounts,
+                signature_values,
+                category_metadata,
+                adjusted_table,
+                category_label
+            )
+        }
+
         colnames(tidy_table)[colnames(tidy_table) == "corr"] <- paste0(category_label, "_corr")
         colnames(tidy_table)[colnames(tidy_table) == "p_value"] <- paste0(category_label, "_p_value")
         colnames(tidy_table)[colnames(tidy_table) == "p_adj"] <- paste0(category_label, "_p_adj")
         colnames(tidy_table)[colnames(tidy_table) == "conf_low"] <- paste0(category_label, "_conf_low")
         colnames(tidy_table)[colnames(tidy_table) == "conf_high"] <- paste0(category_label, "_conf_high")
+        colnames(tidy_table)[colnames(tidy_table) == "adjusted_partial_corr"] <- paste0(category_label, "_adjusted_partial_corr")
+        colnames(tidy_table)[colnames(tidy_table) == "adjusted_p_value"] <- paste0(category_label, "_adjusted_p_value")
+        colnames(tidy_table)[colnames(tidy_table) == "adjusted_p_adj"] <- paste0(category_label, "_adjusted_p_adj")
+        colnames(tidy_table)[colnames(tidy_table) == "adjusted_conf_low"] <- paste0(category_label, "_adjusted_conf_low")
+        colnames(tidy_table)[colnames(tidy_table) == "adjusted_conf_high"] <- paste0(category_label, "_adjusted_conf_high")
+        colnames(tidy_table)[colnames(tidy_table) == "adjusted_n"] <- paste0(category_label, "_adjusted_n")
+        colnames(tidy_table)[colnames(tidy_table) == "covariates_requested"] <- paste0(category_label, "_covariates_requested")
+        colnames(tidy_table)[colnames(tidy_table) == "covariates_used"] <- paste0(category_label, "_covariates_used")
+        colnames(tidy_table)[colnames(tidy_table) == "adjusted_status"] <- paste0(category_label, "_adjusted_status")
         colnames(tidy_table) <- gsub(" ", "", colnames(tidy_table), fixed = TRUE)
 
-        list(table = tidy_table, plot = gp, scatter = scatter_df)
+        list(
+            table = tidy_table,
+            plot = gp,
+            scatter = scatter_df,
+            adjusted_plot = adjusted_plot,
+            adjusted_scatter = adjusted_scatter,
+            adjusted_table = adjusted_table
+        )
     }
 
     correlate_rows_with_vector <- function(expr_matrix, target_vec, target_label, target_type) {
@@ -930,8 +1211,10 @@ Multi_Gene_Correlations_to_Signature <- function(
 
     gene_tables <- list()
     bar_plots <- list()
+    adjusted_bar_plots <- list()
     samples_by_category <- list()
     scatter_records <- list()
+    adjusted_scatter_plots <- list()
 
     for (cat in categories) {
         label <- category_labels[[cat]]
@@ -944,10 +1227,16 @@ Multi_Gene_Correlations_to_Signature <- function(
         }
         expr_subset <- gene_expression[, current_samples, drop = FALSE]
         sig_subset <- signature_vector[current_samples]
-        cat_result <- calculate_correlation(expr_subset, sig_subset, label)
+        cat_result <- calculate_correlation(expr_subset, sig_subset, label, cat_meta)
         gene_tables[[cat]] <- cat_result$table
         bar_plots[[label]] <- cat_result$plot
         scatter_records[[label]] <- cat_result$scatter
+        if (!is.null(cat_result$adjusted_plot)) {
+            adjusted_bar_plots[[label]] <- cat_result$adjusted_plot
+        }
+        if (!is.null(cat_result$adjusted_scatter)) {
+            adjusted_scatter_plots[[label]] <- cat_result$adjusted_scatter
+        }
     }
 
     gene_tables <- gene_tables[!vapply(gene_tables, is.null, logical(1))]
@@ -956,10 +1245,17 @@ Multi_Gene_Correlations_to_Signature <- function(
     }
 
     if (include_all_category) {
-        all_result <- calculate_correlation(gene_expression, signature_vector, all_label)
+        all_meta <- meta_filtered %>% filter(.data[[sample_column]] %in% colnames(gene_expression))
+        all_result <- calculate_correlation(gene_expression, signature_vector, all_label, all_meta)
         gene_tables[[all_label]] <- all_result$table
         bar_plots[[all_label]] <- all_result$plot
         scatter_records[[all_label]] <- all_result$scatter
+        if (!is.null(all_result$adjusted_plot)) {
+            adjusted_bar_plots[[all_label]] <- all_result$adjusted_plot
+        }
+        if (!is.null(all_result$adjusted_scatter)) {
+            adjusted_scatter_plots[[all_label]] <- all_result$adjusted_scatter
+        }
         samples_by_category[[all_label]] <- ncol(gene_expression)
     }
 
@@ -1024,6 +1320,62 @@ Multi_Gene_Correlations_to_Signature <- function(
         # print(heatmap_object)
     }
 
+    adjusted_heatmap_object <- NULL
+    if (isTRUE(run_covariate_adjusted) && isTRUE(plot_adjusted_results)) {
+        adjusted_vectors <- lapply(names(gene_tables), function(name) {
+            tbl <- gene_tables[[name]]
+            adjusted_col <- grep("_adjusted_partial_corr$", colnames(tbl), value = TRUE)[1]
+            if (is.na(adjusted_col) || !length(adjusted_col)) {
+                return(NULL)
+            }
+            stats::setNames(tbl[[adjusted_col]], tbl$gene)
+        })
+        names(adjusted_vectors) <- names(gene_tables)
+        adjusted_vectors <- adjusted_vectors[!vapply(adjusted_vectors, is.null, logical(1))]
+        if (length(adjusted_vectors) > 0) {
+            adjusted_genes <- unique(unlist(lapply(adjusted_vectors, names)))
+            adjusted_matrix <- do.call(cbind, lapply(adjusted_vectors, function(vec) vec[adjusted_genes]))
+            rownames(adjusted_matrix) <- adjusted_genes
+            adjusted_display_names <- names(adjusted_vectors)
+            adjusted_display_names <- ifelse(
+                adjusted_display_names %in% names(category_labels),
+                category_labels[adjusted_display_names],
+                adjusted_display_names
+            )
+            colnames(adjusted_matrix) <- adjusted_display_names
+
+            max_abs_adjusted <- max(abs(adjusted_matrix), na.rm = TRUE)
+            if (!is.finite(max_abs_adjusted) || max_abs_adjusted == 0) {
+                max_abs_adjusted <- 1
+            }
+            rounding_step <- max(0.1, signif(max_abs_adjusted / 5, 1))
+            max_abs_adjusted <- ceiling(max_abs_adjusted / rounding_step) * rounding_step
+            mid_adjusted <- max_abs_adjusted / 2
+            color_breaks <- c(-max_abs_adjusted, -mid_adjusted, 0, mid_adjusted, max_abs_adjusted)
+            adjusted_col_fun <- circlize::colorRamp2(color_breaks, c("darkblue", "lightblue", "white", "pink", "darkred"))
+            adjusted_heatmap_object <- ComplexHeatmap::Heatmap(
+                adjusted_matrix,
+                name = "Partial r",
+                column_title = stringr::str_wrap(sprintf("Adjusted partial correlations to %s", full_signature_title), width = 40),
+                col = adjusted_col_fun,
+                show_row_dend = show_row_dendrogram,
+                width = grid::unit(rep(heatmap_width, ncol(adjusted_matrix)), "cm"),
+                row_names_side = "left",
+                row_names_max_width = grid::unit(6, "cm"),
+                heatmap_legend_param = list(
+                    title = "Partial r",
+                    at = color_breaks,
+                    labels = formatC(color_breaks, format = "f", digits = 2)
+                )
+            )
+            if (isTRUE(add_text_to_heatmap)) {
+                adjusted_heatmap_object@matrix_param$cell_fun <- function(j, i, x, y, width, height, fill) {
+                    grid::grid.text(sprintf("%.1f", adjusted_matrix[i, j]), x, y, gp = grid::gpar(fontsize = 10))
+                }
+            }
+        }
+    }
+
     merged_df <- Reduce(function(acc, tbl) dplyr::full_join(acc, tbl, by = "gene"), gene_tables)
 
     scatter_plots <- lapply(names(scatter_records), function(name) {
@@ -1078,13 +1430,20 @@ Multi_Gene_Correlations_to_Signature <- function(
         fdr_correction = "BH",
         clinical_columns_requested = clinical_columns,
         clinical_use_signature = clinical_use_signature,
-        clinical_use_genes = clinical_use_genes
+        clinical_use_genes = clinical_use_genes,
+        run_covariate_adjusted = run_covariate_adjusted,
+        covariate_columns_requested = covariate_columns,
+        minimum_adjusted_samples = minimum_adjusted_samples,
+        plot_adjusted_results = plot_adjusted_results
     )
 
     plots <- list(
         barplots = bar_plots,
         heatmap = heatmap_object,
         scatter = scatter_plots,
+        adjusted_barplots = adjusted_bar_plots,
+        adjusted_heatmap = adjusted_heatmap_object,
+        adjusted_scatter = adjusted_scatter_plots,
         clinical = if (!is.null(clinical_results)) clinical_results$plots else NULL
     )
 

@@ -145,7 +145,11 @@ opt <- modifyList(list(
     clinical_columns = "",
     clinical_use_signature = "true",
     clinical_use_genes = "false",
-    clinical_box_colors = ""
+    clinical_box_colors = "",
+    run_covariate_adjusted = "false",
+    covariate_columns = "",
+    minimum_adjusted_samples = "5",
+    plot_adjusted_results = "true"
 ), parse_kv_args())
 
 # Validate required inputs
@@ -170,6 +174,10 @@ clinical_columns <- parse_list(opt$clinical_columns)
 clinical_use_signature <- parse_bool(opt$clinical_use_signature, TRUE)
 clinical_use_genes <- parse_bool(opt$clinical_use_genes, FALSE)
 clinical_box_colors <- parse_list(opt$clinical_box_colors)
+run_covariate_adjusted <- parse_bool(opt$run_covariate_adjusted, FALSE)
+covariate_columns <- parse_list(opt$covariate_columns)
+minimum_adjusted_samples <- as.numeric(opt$minimum_adjusted_samples)
+plot_adjusted_results <- parse_bool(opt$plot_adjusted_results, TRUE)
 
 # Prepare output folders
 base_out <- opt$output_dir
@@ -179,10 +187,17 @@ scatter_out <- if (nzchar(opt$scatter_dir)) opt$scatter_dir else file.path(base_
 table_out <- if (nzchar(opt$tables_dir)) opt$tables_dir else file.path(base_out, "tables")
 meta_out <- file.path(base_out, "metadata")
 clinical_plot_dir <- if (length(clinical_columns) > 0) file.path(base_out, "clinical") else NULL
+adjusted_base_out <- if (isTRUE(run_covariate_adjusted) && isTRUE(plot_adjusted_results)) file.path(base_out, "adjusted") else NULL
+adjusted_bar_out <- if (!is.null(adjusted_base_out)) file.path(adjusted_base_out, "barplots") else NULL
+adjusted_heat_out <- if (!is.null(adjusted_base_out)) file.path(adjusted_base_out, "heatmap") else NULL
+adjusted_scatter_out <- if (!is.null(adjusted_base_out)) file.path(adjusted_base_out, "scatter") else NULL
 
 dirs_to_create <- c(base_out, bar_out, heat_out, scatter_out, table_out, meta_out)
 if (!is.null(clinical_plot_dir)) {
     dirs_to_create <- c(dirs_to_create, clinical_plot_dir)
+}
+if (!is.null(adjusted_base_out)) {
+    dirs_to_create <- c(dirs_to_create, adjusted_base_out, adjusted_bar_out, adjusted_heat_out, adjusted_scatter_out)
 }
 lapply(unique(dirs_to_create), ensure_dir)
 
@@ -220,7 +235,11 @@ res <- Multi_Gene_Correlations_to_Signature(
     clinical_columns = clinical_columns,
     clinical_use_signature = clinical_use_signature,
     clinical_use_genes = clinical_use_genes,
-    clinical_box_colors = clinical_box_colors
+    clinical_box_colors = clinical_box_colors,
+    run_covariate_adjusted = run_covariate_adjusted,
+    covariate_columns = covariate_columns,
+    minimum_adjusted_samples = minimum_adjusted_samples,
+    plot_adjusted_results = plot_adjusted_results
 )
 
 # Save tables
@@ -283,6 +302,48 @@ if (!is.null(res$plots$scatter) && length(res$plots$scatter) > 0) {
     }
 }
 
+if (!is.null(adjusted_base_out)) {
+    if (!is.null(res$plots$adjusted_barplots) && length(res$plots$adjusted_barplots) > 0) {
+        for (nm in names(res$plots$adjusted_barplots)) {
+            plt <- res$plots$adjusted_barplots[[nm]]
+            if (inherits(plt, "ggplot")) {
+                fn <- file.path(adjusted_bar_out, paste0("adjusted_barplot_", safe_name(nm), ".png"))
+                ggplot2::ggsave(fn, plt, width = 10, height = 8, dpi = 150)
+            }
+        }
+    }
+    if (!is.null(res$plots$adjusted_heatmap)) {
+        fn <- file.path(adjusted_heat_out, "adjusted_heatmap.png")
+        res_dpi <- 150
+        png(fn, width = 2600, height = 2400, res = res_dpi)
+        tryCatch(
+            {
+                grid::grid.newpage()
+                ComplexHeatmap::draw(
+                    res$plots$adjusted_heatmap,
+                    heatmap_legend_side = "right",
+                    annotation_legend_side = "right",
+                    padding = grid::unit(c(1.0, 11.0, 1.2, 1.0), "cm")
+                )
+            },
+            error = function(e) {
+                cat("Error drawing adjusted heatmap:\n")
+                print(e)
+            }
+        )
+        dev.off()
+    }
+    if (!is.null(res$plots$adjusted_scatter) && length(res$plots$adjusted_scatter) > 0) {
+        for (nm in names(res$plots$adjusted_scatter)) {
+            plt <- res$plots$adjusted_scatter[[nm]]
+            if (inherits(plt, "ggplot")) {
+                fn <- file.path(adjusted_scatter_out, paste0("adjusted_scatter_", safe_name(nm), ".png"))
+                ggplot2::ggsave(fn, plt, width = 12, height = 8, dpi = 150)
+            }
+        }
+    }
+}
+
 clinical_gene_table_path <- NULL
 clinical_signature_table_path <- NULL
 clinical_plot_paths <- character(0)
@@ -322,6 +383,9 @@ if (requireNamespace("jsonlite", quietly = TRUE)) {
 cat(paste0("  Barplots: ", bar_out, "\n"))
 cat(paste0("  Heatmap: ", heat_out, "\n"))
 cat(paste0("  Scatter: ", scatter_out, "\n\n"))
+if (!is.null(adjusted_base_out)) {
+    cat(paste0("  Adjusted results: ", adjusted_base_out, "\n"))
+}
 if (!is.null(clinical_gene_table_path)) {
     cat(paste0("  Clinical gene correlations: ", clinical_gene_table_path, "\n"))
 }

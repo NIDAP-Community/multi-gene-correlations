@@ -112,6 +112,10 @@ singularity run \
 | `--clinical_use_signature` | `true` | Correlate the computed signature score against the requested clinical columns. |
 | `--clinical_use_genes` | `false` | Correlate each gene in `--genes` with the requested clinical columns (may generate large tables). |
 | `--clinical_box_colors` | (auto) | Comma-separated color codes (hex or names) for categorical clinical box plots; defaults to 20 distinct colors. |
+| `--run_covariate_adjusted` | `false` | Also compute covariate-adjusted partial Pearson correlations. |
+| `--covariate_columns` | (none) | Comma-separated metadata columns used for covariate adjustment; required when `--run_covariate_adjusted true`. |
+| `--minimum_adjusted_samples` | `5` | Minimum complete-case samples required for each adjusted correlation. |
+| `--plot_adjusted_results` | `true` | Save adjusted bar plots, heatmap, and residual scatter plots under `output/adjusted/`. |
  
 ### Clinical correlations
 
@@ -128,12 +132,25 @@ Enable clinical associations by pointing `--clinical_columns` to one or more met
 - Numeric clinical scatter plots annotate each gene facet and the signature plot with the exact Pearson r and p values to mirror the table outputs.
 - Results are written to `tables/clinical_signature_correlations.csv` (signature) and `tables/clinical_gene_correlations.csv` (genes, optional).
 
+### Covariate-adjusted correlations
+
+Enable partial correlations by providing one or more metadata covariates:
+
+```
+--run_covariate_adjusted true --covariate_columns "batch,sex"
+```
+
+- Each gene and the signature score are residualized on the requested covariates within each category, then the residuals are correlated with Pearson `r`.
+- Constant or all-missing covariates within a category are dropped and recorded in `pathways.csv`.
+- Adjusted columns are appended to `tables/pathways.csv`, including partial r, raw p-value, BH-adjusted p-value, complete-case n, covariates requested/used, and status.
+- Adjusted plots are saved under `output/adjusted/` when `--plot_adjusted_results true`.
+
 ## Bind mount layout
 
 The container follows the Container-as-a-Function model and expects explicit bind mounts:
 
 - `/data`: read-only directory containing counts, metadata, and optional gene lists.
-- `/output`: writable directory where the pipeline writes `tables/`, `barplots/`, `scatter/`, `heatmap/`, and `clinical/` artifacts.
+- `/output`: writable directory where the pipeline writes `tables/`, `barplots/`, `scatter/`, `heatmap/`, `clinical/`, and optional `adjusted/` artifacts.
 
 Always map host paths into those locations. The helper script below enforces the layout automatically.
 
@@ -204,6 +221,10 @@ output/
 |   ├── scatter_Category1.png # Signature vs gene expression with r/p annotations per facet
 |   ├── scatter_Category2.png
 |   └── scatter_all.png (if the literal lowercase `all` was included in --categories)
+├── adjusted/ (optional)
+│   ├── barplots/adjusted_barplot_Category1.png
+│   ├── heatmap/adjusted_heatmap.png
+│   └── scatter/adjusted_scatter_Category1.png
 └── clinical/ (optional)
   ├── clinical_scatter_PSA.png           # Signature vs numeric clinical variable
   ├── clinical_scatter_signature_vs_PSA.png # Signature-specific scatter (numeric clinical)
